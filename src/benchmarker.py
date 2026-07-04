@@ -3,6 +3,7 @@ import time
 import json
 import sys
 import argparse
+from datetime import datetime, timezone
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -19,11 +20,18 @@ class BenchmarkRunner:
         self.instances_dir = instances_dir
         self.files = [f for f in os.listdir(instances_dir) if f.endswith('.fjs')]
 
-    def run_benchmark(self, algorithms: dict[str, "FJSSPAlgorithm"], k: int, filter: list[str] = []) -> tuple[list[str], list[str]]:
+    def run_benchmark(
+        self,
+        algorithms: dict[str, "FJSSPAlgorithm"],
+        k: int,
+        filter: list[str] = [],
+        progress_log_path: str = "results/run_progress.jsonl"
+    ) -> tuple[list[str], list[str]]:
         parser = WorkerBenchmarkParser()
         created_result_files = list[str]()
         created_history_files = list[str]()
         os.makedirs("results", exist_ok=True)
+        completed_runs = self._load_completed_runs_from_log(progress_log_path)
 
         for name, algorithm in algorithms.items():
             print(f"Starting Algorithm: {name}")
@@ -40,43 +48,93 @@ class BenchmarkRunner:
 
                 filepath = os.path.join(self.instances_dir, filename)
                 print(f"Running File: {filename}...", flush=True)
-                
-                instance_results = []
-                
-                for run_idx in range(k):
-                    print(f"\tRun: {run_idx + 1}/{k}")
+                run_key = self._run_key(name, filename)
+
+                instance_results = self._load_existing_results(output_path)
+                existing_run_ids = {
+                    int(row["Run_ID"])
+                    for row in instance_results
+                    if isinstance(row, dict) and "Run_ID" in row
+                }
+
+                completed_for_instance = completed_runs.get(run_key, set()) | existing_run_ids
+                if len(completed_for_instance) >= k:
+                    print(f"\tAll {k} runs already completed. Skipping.")
+                    continue
+
+                for run_id in range(1, k + 1):
+                    if run_id in completed_for_instance:
+                        print(f"\tRun: {run_id}/{k} (already completed, skipping)")
+                        continue
+
+                    print(f"\tRun: {run_id}/{k}")
+                    self._append_run_log(progress_log_path, {
+                        "timestamp": self._utc_now_iso(),
+                        "event": "started",
+                        "algorithm": name,
+                        "instance": filename,
+                        "run_id": run_id,
+                    })
+
                     start_time = time.time()
-                    encoding = parser.parse_benchmark(filepath)
-                    
-                    best_candidate, history = algorithm.solve(encoding)
+                    try:
+                        encoding = parser.parse_benchmark(filepath)
 
-                    sequence, machines, workers = best_candidate.get_sequences()
-                    start_times, m_fixed, w_fixed = translate(sequence, machines, workers, encoding.durations())
-                    
-                    runtime = time.time() - start_time
+                        best_candidate, history = algorithm.solve(encoding)
 
-                    if run_idx == 0:
-                        self._update_history_json(hist_path, filename, history)
+                        sequence, machines, workers = best_candidate.get_sequences()
+                        start_times, m_fixed, w_fixed = translate(sequence, machines, workers, encoding.durations())
 
-                    run_data = {
-                        "Algorithm": name,
-                        "Instance": filename,
-                        "Run_ID": run_idx + 1,
-                        "Makespan": float(best_candidate.makespan),
-                        "Balance": round(best_candidate.get_balance(), 2),
-                        "Evaluations": algorithm.get_evaluations(),
-                        "Runtime": round(runtime, 2),
-                        "start_times": [int(t) for t in start_times],
-                        "machine_assignments": [int(m) for m in m_fixed],
-                        "worker_assignments": [int(w) for w in w_fixed]
-                    }
-                    
-                    instance_results.append(run_data)
-                    
-                    with open(output_path, 'w') as f:
-                        json.dump(instance_results, f, indent=4)
-                    
-                    print(f"\tRun {run_idx + 1} saved (Makespan: {best_candidate.makespan})")
+                        runtime = time.time() - start_time
+
+                        if run_id == 1 and filename not in self._read_history_instance_keys(hist_path):
+                            self._update_history_json(hist_path, filename, history)
+
+                        run_data = {
+                            "Algorithm": name,
+                            "Instance": filename,
+                            "Run_ID": run_id,
+                            "Makespan": float(best_candidate.makespan),
+                            "Balance": round(best_candidate.get_balance(), 2),
+                            "Evaluations": algorithm.get_evaluations(),
+                            "Runtime": round(runtime, 2),
+                            "start_times": [int(t) for t in start_times],
+                            "machine_assignments": [int(m) for m in m_fixed],
+                            "worker_assignments": [int(w) for w in w_fixed]
+                        }
+
+                        instance_results = [r for r in instance_results if int(r.get("Run_ID", -1)) != run_id]
+                        instance_results.append(run_data)
+                        instance_results.sort(key=lambda r: int(r.get("Run_ID", 0)))
+
+                        with open(output_path, 'w') as f:
+                            json.dump(instance_results, f, indent=4)
+
+                        self._append_run_log(progress_log_path, {
+                            "timestamp": self._utc_now_iso(),
+                            "event": "completed",
+                            "algorithm": name,
+                            "instance": filename,
+                            "run_id": run_id,
+                            "makespan": float(best_candidate.makespan),
+                            "runtime": round(runtime, 2)
+                        })
+
+                        completed_for_instance.add(run_id)
+                        completed_runs[run_key] = completed_for_instance
+                        print(f"\tRun {run_id} saved (Makespan: {best_candidate.makespan})")
+                    except Exception as e:
+                        runtime = time.time() - start_time
+                        self._append_run_log(progress_log_path, {
+                            "timestamp": self._utc_now_iso(),
+                            "event": "failed",
+                            "algorithm": name,
+                            "instance": filename,
+                            "run_id": run_id,
+                            "runtime": round(runtime, 2),
+                            "error": str(e)
+                        })
+                        raise
 
                 print(f"Completed all runs for {filename}.")
 
@@ -96,6 +154,77 @@ class BenchmarkRunner:
         
         with open(path, 'w') as f:
             json.dump(data, f)
+
+    def _utc_now_iso(self) -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def _run_key(self, algorithm: str, instance: str) -> str:
+        return f"{algorithm}::{instance}"
+
+    def _append_run_log(self, log_path: str, entry: dict) -> None:
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        with open(log_path, 'a') as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def _load_completed_runs_from_log(self, log_path: str) -> dict[str, set[int]]:
+        completed: dict[str, set[int]] = {}
+        if not os.path.exists(log_path):
+            return completed
+
+        with open(log_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                if row.get("event") != "completed":
+                    continue
+
+                algorithm = row.get("algorithm")
+                instance = row.get("instance")
+                run_id = row.get("run_id")
+
+                if not algorithm or not instance or not isinstance(run_id, int):
+                    continue
+
+                key = self._run_key(algorithm, instance)
+                if key not in completed:
+                    completed[key] = set()
+                completed[key].add(run_id)
+
+        return completed
+
+    def _load_existing_results(self, output_path: str) -> list[dict]:
+        if not os.path.exists(output_path):
+            return []
+
+        try:
+            with open(output_path, 'r') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return [row for row in data if isinstance(row, dict)]
+        except json.JSONDecodeError:
+            pass
+
+        return []
+
+    def _read_history_instance_keys(self, path: str) -> set[str]:
+        if not os.path.exists(path):
+            return set()
+
+        try:
+            with open(path, 'r') as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return set(data.keys())
+        except json.JSONDecodeError:
+            return set()
+
+        return set()
     
     def merge_results(self, algorithm_name: str):
         """
@@ -283,6 +412,12 @@ def main() -> None:
     run_parser.add_argument("--k", type=int, default=10, help="Number of runs per instance")
     run_parser.add_argument("--alg", nargs="*", help="Specific algorithm(s) to run (e.g., LAHC HYBRID)")
     run_parser.add_argument("--instances", nargs="*", help="Instances to run the benchmarks on")
+    run_parser.add_argument(
+        "--progress-log",
+        type=str,
+        default="results/run_progress.jsonl",
+        help="Path to append-only JSONL run progress log used for resume"
+    )
 
     merge_parser = subparsers.add_parser("merge", help="Merge instance JSONs into one master file")
     merge_parser.add_argument("--alg", type=str, required=True, help="Algorithm name to merge (e.g., LAHC)")
@@ -306,7 +441,7 @@ def main() -> None:
 
     if args.command == "run":
         available_algorithms = {
-            "LAHC": lambda: LAHCSolver(L=3000, max_iters=300_000),
+            "LAHC": lambda: LAHCSolver(L=10000, max_iters=1_000_000),
             "HYBRID": lambda: HybridSPEALAHC(pop_size=40, max_generations=200, lahc_iters=300, archive_size=20, lahc_l=75, mutation_rate=0.03),
             "SPEA-II": lambda: SPEA2Solver(pop_size=378,archive_size=110,max_generations=500,mutation_rate=0.03663189655760893,mutation_limit=40,nuke_limit=70,TABU_THRESHOLD=20,TABU_DURATION=15),
             "ML": lambda: MLSolver(strategy=Strategy.PLUS, M=10, L=50, max_generations=50),
@@ -325,7 +460,12 @@ def main() -> None:
             print("Error: No valid algorithms selected.")
             return
 
-        runner.run_benchmark(selected_algorithms, k=args.k, filter=args.instances)
+        runner.run_benchmark(
+            selected_algorithms,
+            k=args.k,
+            filter=args.instances,
+            progress_log_path=args.progress_log
+        )
 
     elif args.command == "merge":
         runner.merge_results(args.alg)
