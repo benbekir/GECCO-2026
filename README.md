@@ -1,9 +1,9 @@
 # Competition
 This repository contains a meta-heuristic solution for the [Competition on Flexible Job Shop Scheduling Problems with Worker Flexibility under Uncertainty](https://gecco-2026.sigevo.org/Competition?itemId=8261) held by the Genetic and Evolutionary Computation Conference ([GECCO](https://gecco-2026.sigevo.org/HomePage)).
 
-The link to the original competition repository can be found [here](https://github.com/jrc-rodec/FJSSP-W-Competition).
+The link to the original competition repository can be found on Github: https://github.com/jrc-rodec/FJSSP-W-Competition.
 
-The published paper can be found [here](https://dl.acm.org/doi/10.1145/3795101.3815569).
+Our paper is published on the ACM Library: https://dl.acm.org/doi/10.1145/3795101.3815569.
 
 # Goal
 The goal is to find a schedule that minimizes the makespan and the workload balance while respecting the constraints of machine and worker availability.
